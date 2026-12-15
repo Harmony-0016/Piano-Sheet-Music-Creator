@@ -21,11 +21,13 @@ A minimalist, monochrome piano composition studio for engraving grand-staff shee
 - **Structured Composition Panels**: Dedicated tabs for **Inspector**, **Sections** (rehearsal marks and form playback), **Guide** (notation reference & keyboard shortcuts), and **Score** (key/time signatures, tempo, and templates).
 - **Export**: Standard MIDI (`.mid`) preserving ties, slurs, dynamics, and pedal, JSON project export/import, and clean print-to-PDF engraving.
 
-## TypeScript & Architecture Textbook
+## Documentation & Engineering PDFs
 
-This repository includes an in-depth, Android-Developer-Guide-inspired engineering textbook covering every file in Partitura—complete with architecture diagrams, standalone dummy programs, and TypeScript structuring lessons:
+This repository includes three companion PDFs inside `docs/`:
 
-- [`docs/Partitura_TypeScript_Architecture_Guide.pdf`](docs/Partitura_TypeScript_Architecture_Guide.pdf)
+- **TypeScript & Code Structuring Textbook**: [`docs/Partitura_TypeScript_Architecture_Guide.pdf`](docs/Partitura_TypeScript_Architecture_Guide.pdf) — Android-Developer-Guide-inspired textbook covering every module with architecture diagrams and 8 standalone dummy-program labs.
+- **Piano Enhancement Playbook**: [`docs/Partitura_Piano_Enhancement_Playbook.pdf`](docs/Partitura_Piano_Enhancement_Playbook.pdf) — Visual roadmap of 14 piano upgrades with an impact/effort matrix, exact files to edit, copy-paste prompts, and a quick-edit map.
+- **Complete File Directory**: [`docs/Partitura_Complete_File_Directory.pdf`](docs/Partitura_Complete_File_Directory.pdf) — Exhaustive reference defining every file in the repository, its exports, connections, and exact responsibility.
 
 ## Live Demo on GitHub Pages
 
