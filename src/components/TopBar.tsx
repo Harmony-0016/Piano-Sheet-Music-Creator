@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Download,
   FilePlus2,
+  Mic,
   Pause,
   Piano,
   Play,
@@ -44,6 +45,7 @@ interface TopBarProps {
   onUndo: () => void;
   onRedo: () => void;
   onToggleKeyboard: () => void;
+  onOpenRecord: () => void;
   onOpenExport: () => void;
 }
 
@@ -74,6 +76,7 @@ export function TopBar({
   onUndo,
   onRedo,
   onToggleKeyboard,
+  onOpenRecord,
   onOpenExport,
 }: TopBarProps) {
   return (
@@ -175,6 +178,17 @@ export function TopBar({
             className="h-8 w-8 rounded-[4px] flex items-center justify-center text-[#D4D4D8] hover:text-white hover:bg-[#3F3F46] transition-colors shrink-0"
           >
             <Square className="w-3.5 h-3.5 fill-current" />
+          </button>
+          <button
+            type="button"
+            onClick={onOpenRecord}
+            aria-label="Record piano via microphone"
+            title="Record live piano audio from microphone"
+            data-testid="open-record-btn"
+            className="h-8 px-2.5 rounded-[4px] flex items-center gap-1.5 text-[12px] font-medium text-[#E4E4E7] hover:text-white hover:bg-[#3F3F46] border-l border-[#3F3F46] ml-0.5 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Mic className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Record</span>
           </button>
         </div>
 

@@ -2,11 +2,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ExportModal } from './components/ExportModal';
 import { GrandStaffCanvas } from './components/GrandStaffCanvas';
 import { InfoInspectorPanel } from './components/InfoInspectorPanel';
+import { MicRecordModal } from './components/MicRecordModal';
 import { NotationPalette } from './components/NotationPalette';
 import { PianoKeyboard } from './components/PianoKeyboard';
 import { SketchLibraryDrawer } from './components/SketchLibraryDrawer';
 import { TopBar } from './components/TopBar';
 import { pianoAudioEngine, type PlaybackProgress } from './music/audioEngine';
+import type { TranscriptionResult } from './music/pianoTranscriber';
 import {
   addMeasureToScore,
   addNoteToMeasure,
@@ -104,6 +106,7 @@ export default function App() {
   const [stepInputBeat, setStepInputBeat] = useState(0);
   const [showExportModal, setShowExportModal] = useState(false);
   const [showSketchLibrary, setShowSketchLibrary] = useState(false);
+  const [showRecordModal, setShowRecordModal] = useState(false);
   const [mobilePane, setMobilePane] = useState<'sheet' | 'palette' | 'info'>('sheet');
 
   // Playback state
@@ -779,6 +782,10 @@ export default function App() {
         onUndo={handleUndo}
         onRedo={handleRedo}
         onToggleKeyboard={() => setShowKeyboard((v) => !v)}
+        onOpenRecord={() => {
+          handleStop();
+          setShowRecordModal(true);
+        }}
         onOpenExport={() => setShowExportModal(true)}
       />
 
@@ -1033,6 +1040,20 @@ export default function App() {
             resetEditorCursors();
           }}
           onClose={() => setShowExportModal(false)}
+        />
+      )}
+
+      {showRecordModal && (
+        <MicRecordModal
+          score={score}
+          onApplyTranscription={(result: TranscriptionResult) => {
+            handleStop();
+            commitScore(result.score);
+            setSelectedNoteId(null);
+            setSelectedMeasureIndex(result.firstAddedMeasureIndex);
+            setMobilePane('sheet');
+          }}
+          onClose={() => setShowRecordModal(false)}
         />
       )}
     </div>
