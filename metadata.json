@@ -1,0 +1,6 @@
+{
+  "name": "Partitura — Piano Composition Studio",
+  "description": "A monochrome piano sheet music composition studio with drag-and-drop notation, section guides, interactive grand staff engraving, and realistic Web Audio piano playback.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
