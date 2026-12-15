@@ -138,8 +138,9 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [score]);
 
-  // Attach playback listener
+  // Attach playback listener and preload real acoustic concert grand samples
   useEffect(() => {
+    pianoAudioEngine.preloadSamples();
     pianoAudioEngine.setProgressListener((progress) => {
       setPlayback(progress);
     });

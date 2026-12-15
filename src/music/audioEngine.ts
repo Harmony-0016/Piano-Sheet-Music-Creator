@@ -1,4 +1,11 @@
 import {
+  SALAMANDER_SAMPLES,
+  SAMPLE_CDN_BASES,
+  computeAcousticVoiceParams,
+  findNearestSample,
+  type PianoSampleSpec,
+} from './pianoSampler';
+import {
   resolveTiedPlaybackEvents,
   type ResolvedPlaybackEvent,
 } from './scoreOperations';
@@ -21,25 +28,33 @@ export interface PlaybackProgress {
 type ScheduledNote = ResolvedPlaybackEvent;
 
 /**
- * Acoustic Concert Grand Piano Synthesizer & Scheduler
+ * True Acoustic Concert Grand Piano Engine & Scheduler
  *
- * Uses pure additive sine partials with steel-string inharmonicity, triple-string
- * unison beating, per-partial frequency-dependent decay, wool-felt hammer noise
- * transient, wooden soundboard body EQ, and a synthesized concert hall impulse
- * response — avoiding harsh electronic waveforms.
+ * Plays genuine multi-sampled Yamaha C5 Concert Grand Piano recordings
+ * (Salamander Grand Piano, sampled every minor third across all 88 keys A0–C8)
+ * with velocity-sensitive hammer brightness filtering, realistic damper release
+ * and sustain pedal resonance, bench-perspective stereo imaging, and subtle
+ * concert-hall room ambience. Includes an offline-only warm acoustic fallback.
  */
 class PianoAudioEngine {
   private ctx: AudioContext | null = null;
+  private inputBus: BiquadFilterNode | null = null;
   private dryBus: GainNode | null = null;
   private wetBus: GainNode | null = null;
-  private bodyEqLow: BiquadFilterNode | null = null;
-  private bodyEqHigh: BiquadFilterNode | null = null;
   private compressor: DynamicsCompressorNode | null = null;
   private masterGain: GainNode | null = null;
-  private hammerNoiseBuffer: AudioBuffer | null = null;
   private volume = 0.82;
 
+  // Real Yamaha C5 Grand Piano sample storage
+  private rawBuffers: Map<number, ArrayBuffer> = new Map();
+  private decodedBuffers: Map<number, AudioBuffer> = new Map();
+  private inFlightFetches: Map<number, Promise<ArrayBuffer | null>> = new Map();
+  private inFlightDecodes: Map<number, Promise<AudioBuffer | null>> = new Map();
+  private preloadStarted = false;
+  private corePreloadPromise: Promise<void> | null = null;
+
   private isPlaying = false;
+  private playSessionId = 0;
   private rafId: number | null = null;
   private schedulerTimer: number | null = null;
 
@@ -59,24 +74,8 @@ class PianoAudioEngine {
   private activeVoices: Set<{ stop: (time?: number) => void }> = new Set();
   private onProgress: ((progress: PlaybackProgress) => void) | null = null;
 
-  private createHammerNoiseBuffer(ctx: AudioContext): AudioBuffer {
-    const length = Math.floor(ctx.sampleRate * 0.06);
-    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    // Soft pink-ish felt noise (running average softens harsh white hiss)
-    let prev = 0;
-    for (let i = 0; i < length; i += 1) {
-      const white = Math.random() * 2 - 1;
-      prev = prev * 0.72 + white * 0.28;
-      // Natural hammer contact envelope baked into buffer
-      const env = Math.pow(1 - i / length, 2.2);
-      data[i] = prev * env;
-    }
-    return buffer;
-  }
-
   private createConcertHallImpulse(ctx: AudioContext): AudioBuffer {
-    const duration = 1.65;
+    const duration = 1.45;
     const length = Math.floor(ctx.sampleRate * duration);
     const impulse = ctx.createBuffer(2, length, ctx.sampleRate);
 
@@ -85,19 +84,16 @@ class PianoAudioEngine {
       let lp = 0;
       for (let i = 0; i < length; i += 1) {
         const t = i / ctx.sampleRate;
-        // Exponential room decay with warm air damping
-        const decay = Math.exp(-t * 3.1) * (1 - Math.exp(-t * 85));
+        const decay = Math.exp(-t * 3.4) * (1 - Math.exp(-t * 90));
         const noise = Math.random() * 2 - 1;
-        // Low-pass smooth the tail so reverb sounds like wood & air, never metallic
-        lp = lp * 0.62 + noise * 0.38;
-        data[i] = lp * decay * 0.42;
+        lp = lp * 0.68 + noise * 0.32;
+        data[i] = lp * decay * 0.36;
       }
-      // Subtle early lid reflections (11ms, 19ms, 29ms)
-      const reflections = ch === 0 ? [0.011, 0.019, 0.031] : [0.013, 0.023, 0.035];
+      const reflections = ch === 0 ? [0.012, 0.021, 0.033] : [0.014, 0.025, 0.037];
       reflections.forEach((sec, idx) => {
         const sampleIdx = Math.floor(sec * ctx.sampleRate);
         if (sampleIdx < length) {
-          data[sampleIdx] += (0.22 - idx * 0.05) * (ch === 0 ? 1 : -1);
+          data[sampleIdx] += (0.16 - idx * 0.04) * (ch === 0 ? 1 : -1);
         }
       });
     }
@@ -115,49 +111,43 @@ class PianoAudioEngine {
       const ctx = new AudioCtx();
       this.ctx = ctx;
 
-      this.hammerNoiseBuffer = this.createHammerNoiseBuffer(ctx);
-
-      // Wooden grand piano soundboard warmth & natural top-end silkiness
-      this.bodyEqLow = ctx.createBiquadFilter();
-      this.bodyEqLow.type = 'peaking';
-      this.bodyEqLow.frequency.value = 230;
-      this.bodyEqLow.Q.value = 0.75;
-      this.bodyEqLow.gain.value = 2.8;
-
-      this.bodyEqHigh = ctx.createBiquadFilter();
-      this.bodyEqHigh.type = 'highshelf';
-      this.bodyEqHigh.frequency.value = 4600;
-      this.bodyEqHigh.gain.value = -4.5;
+      // Subtle soundboard warmth that complements the real Yamaha C5 recordings
+      this.inputBus = ctx.createBiquadFilter();
+      this.inputBus.type = 'peaking';
+      this.inputBus.frequency.value = 195;
+      this.inputBus.Q.value = 0.7;
+      this.inputBus.gain.value = 1.1;
 
       this.dryBus = ctx.createGain();
-      this.dryBus.gain.value = 0.86;
+      this.dryBus.gain.value = 0.92;
 
       const convolver = ctx.createConvolver();
       convolver.buffer = this.createConcertHallImpulse(ctx);
 
       this.wetBus = ctx.createGain();
-      this.wetBus.gain.value = 0.24;
+      this.wetBus.gain.value = 0.14;
 
       this.compressor = ctx.createDynamicsCompressor();
-      this.compressor.threshold.value = -13;
-      this.compressor.knee.value = 20;
-      this.compressor.ratio.value = 4.5;
-      this.compressor.attack.value = 0.008;
+      this.compressor.threshold.value = -10;
+      this.compressor.knee.value = 18;
+      this.compressor.ratio.value = 3.5;
+      this.compressor.attack.value = 0.01;
       this.compressor.release.value = 0.22;
 
       this.masterGain = ctx.createGain();
       this.masterGain.gain.value = this.volume;
 
-      // Routing: voices -> bodyEqLow -> bodyEqHigh -> (dryBus + convolver->wetBus) -> compressor -> masterGain -> destination
-      this.bodyEqLow.connect(this.bodyEqHigh);
-      this.bodyEqHigh.connect(this.dryBus);
-      this.bodyEqHigh.connect(convolver);
+      this.inputBus.connect(this.dryBus);
+      this.inputBus.connect(convolver);
       convolver.connect(this.wetBus);
 
       this.dryBus.connect(this.compressor);
       this.wetBus.connect(this.compressor);
       this.compressor.connect(this.masterGain);
       this.masterGain.connect(ctx.destination);
+
+      // Decode any samples already prefetched before user gesture
+      this.decodeAvailableRawBuffers(ctx);
     }
 
     if (this.ctx.state === 'suspended') {
@@ -165,7 +155,185 @@ class PianoAudioEngine {
         // Wait for user gesture
       });
     }
+
+    if (!this.preloadStarted) {
+      this.preloadSamples();
+    }
+
     return this.ctx;
+  }
+
+  /**
+   * Prefetches real Yamaha C5 Concert Grand Piano recordings in the background
+   * (core C2–C6 range first, followed by outer bass and extreme treble octaves).
+   */
+  public preloadSamples(): void {
+    if (typeof window === 'undefined' || this.preloadStarted) return;
+    this.preloadStarted = true;
+
+    const prioritySpecs = SALAMANDER_SAMPLES.filter((s) => s.priority);
+    const outerSpecs = SALAMANDER_SAMPLES.filter((s) => !s.priority);
+
+    this.corePreloadPromise = this.fetchBatch(prioritySpecs, 6).then(() => {
+      void this.fetchBatch(outerSpecs, 4);
+    });
+  }
+
+  public getSampleLoadStats(): {
+    fetchedCount: number;
+    decodedCount: number;
+    totalCount: number;
+    isRealPianoReady: boolean;
+  } {
+    return {
+      fetchedCount: this.rawBuffers.size,
+      decodedCount: this.decodedBuffers.size,
+      totalCount: SALAMANDER_SAMPLES.length,
+      isRealPianoReady: this.decodedBuffers.size > 0 || this.rawBuffers.size > 0,
+    };
+  }
+
+  private async fetchBatch(specs: PianoSampleSpec[], concurrency: number): Promise<void> {
+    const queue = [...specs];
+    const worker = async () => {
+      while (queue.length > 0) {
+        const next = queue.shift();
+        if (!next) break;
+        await this.fetchSampleSpec(next);
+      }
+    };
+    const workers = Array.from({ length: Math.min(concurrency, specs.length) }, () => worker());
+    await Promise.all(workers);
+  }
+
+  private fetchSampleSpec(spec: PianoSampleSpec): Promise<ArrayBuffer | null> {
+    const existing = this.rawBuffers.get(spec.midi);
+    if (existing) return Promise.resolve(existing);
+
+    const inflight = this.inFlightFetches.get(spec.midi);
+    if (inflight) return inflight;
+
+    const task = (async () => {
+      for (const baseUrl of SAMPLE_CDN_BASES) {
+        try {
+          const response = await fetch(`${baseUrl}/${spec.file}`, { mode: 'cors' });
+          if (!response.ok) continue;
+          const arrayBuf = await response.arrayBuffer();
+          if (arrayBuf.byteLength < 1024) continue;
+
+          this.rawBuffers.set(spec.midi, arrayBuf);
+          if (this.ctx) {
+            void this.decodeSample(this.ctx, spec.midi, arrayBuf);
+          }
+          return arrayBuf;
+        } catch {
+          // Try fallback CDN
+        }
+      }
+      return null;
+    })().finally(() => {
+      this.inFlightFetches.delete(spec.midi);
+    });
+
+    this.inFlightFetches.set(spec.midi, task);
+    return task;
+  }
+
+  private decodeAvailableRawBuffers(ctx: AudioContext): void {
+    for (const [midi, raw] of this.rawBuffers.entries()) {
+      if (!this.decodedBuffers.has(midi)) {
+        void this.decodeSample(ctx, midi, raw);
+      }
+    }
+  }
+
+  private decodeSample(
+    ctx: AudioContext,
+    midi: number,
+    raw: ArrayBuffer
+  ): Promise<AudioBuffer | null> {
+    const existing = this.decodedBuffers.get(midi);
+    if (existing) return Promise.resolve(existing);
+
+    const inflight = this.inFlightDecodes.get(midi);
+    if (inflight) return inflight;
+
+    // Pass a sliced copy because decodeAudioData detaches the ArrayBuffer
+    const copy = raw.slice(0);
+    const task = ctx
+      .decodeAudioData(copy)
+      .then((audioBuffer) => {
+        this.decodedBuffers.set(midi, audioBuffer);
+        return audioBuffer;
+      })
+      .catch(() => null)
+      .finally(() => {
+        this.inFlightDecodes.delete(midi);
+      });
+
+    this.inFlightDecodes.set(midi, task);
+    return task;
+  }
+
+  private findClosestSpec(midi: number): PianoSampleSpec {
+    const clamped = Math.max(21, Math.min(108, Math.round(midi)));
+    let best = SALAMANDER_SAMPLES[0];
+    let bestDist = Math.abs(clamped - best.midi);
+    for (const spec of SALAMANDER_SAMPLES) {
+      const d = Math.abs(clamped - spec.midi);
+      if (d < bestDist) {
+        best = spec;
+        bestDist = d;
+      }
+    }
+    return best;
+  }
+
+  private async ensureSampleReadyForMidi(
+    ctx: AudioContext,
+    midi: number,
+    timeoutMs = 1200
+  ): Promise<boolean> {
+    if (this.decodedBuffers.size > 0) return true;
+    const spec = this.findClosestSpec(midi);
+    const loadTask = (async () => {
+      const raw = await this.fetchSampleSpec(spec);
+      if (!raw) return false;
+      const decoded = await this.decodeSample(ctx, spec.midi, raw);
+      return Boolean(decoded);
+    })();
+    const timeoutTask = new Promise<boolean>((resolve) => {
+      window.setTimeout(() => resolve(false), timeoutMs);
+    });
+    return Promise.race([loadTask, timeoutTask]);
+  }
+
+  private async ensureCoreSamplesReady(ctx: AudioContext, timeoutMs = 1500): Promise<void> {
+    this.preloadSamples();
+    this.decodeAvailableRawBuffers(ctx);
+
+    const prioritySpecs = SALAMANDER_SAMPLES.filter((s) => s.priority);
+    const decodedPriorityCount = prioritySpecs.filter((s) =>
+      this.decodedBuffers.has(s.midi)
+    ).length;
+    if (decodedPriorityCount >= 8) return;
+
+    const waitTask = (async () => {
+      if (this.corePreloadPromise) {
+        await this.corePreloadPromise;
+      }
+      const decodePromises = prioritySpecs.map((spec) => {
+        const raw = this.rawBuffers.get(spec.midi);
+        return raw ? this.decodeSample(ctx, spec.midi, raw) : Promise.resolve(null);
+      });
+      await Promise.all(decodePromises);
+    })();
+
+    const timeoutTask = new Promise<void>((resolve) => {
+      window.setTimeout(resolve, timeoutMs);
+    });
+
+    await Promise.race([waitTask, timeoutTask]);
   }
 
   public setVolume(value: number): void {
@@ -188,7 +356,7 @@ class PianoAudioEngine {
   }
 
   /**
-   * Synthesizes a realistic acoustic concert grand piano note across the full 88-key range (A0–C8).
+   * Triggers a real recorded Yamaha C5 Concert Grand Piano voice across all 88 keys (A0–C8).
    */
   public triggerPianoVoice(
     midi: number,
@@ -198,146 +366,100 @@ class PianoAudioEngine {
     sustain = false
   ): void {
     const ctx = this.ensureContext();
-    if (!ctx || !this.bodyEqLow) return;
+    if (!ctx || !this.inputBus) return;
 
-    const clampedMidi = Math.max(21, Math.min(108, Math.round(midi)));
     const now = Math.max(startTime, ctx.currentTime);
-    const f0 = midiToFrequency(clampedMidi);
-    const vel = Math.max(0.18, Math.min(1, velocity));
+    const match = findNearestSample(midi, this.decodedBuffers.keys());
 
-    // Normalized position along the 88-key keyboard (0 = A0, 1 = C8)
-    const keyPos = (clampedMidi - 21) / 87;
-    // Upper strings (above F#6, MIDI 90) are naturally undamped on a real grand piano
-    const isUndampedTreble = clampedMidi >= 90;
+    // Ensure the exact local zone sample is fetched & decoded if not yet ready
+    const idealSpec = this.findClosestSpec(midi);
+    if (!this.decodedBuffers.has(idealSpec.midi)) {
+      void this.fetchSampleSpec(idealSpec).then((raw) => {
+        if (raw && this.ctx) void this.decodeSample(this.ctx, idealSpec.midi, raw);
+      });
+    }
 
-    // Natural string decay scales smoothly from long resonant bass (~4.8s) to short sparkling high treble (~0.9s)
-    const naturalRingSec = 4.6 * Math.pow(0.19, keyPos);
-    const holdSec = Math.max(0.1, durationSec);
-    const releaseSec = sustain || isUndampedTreble
-      ? Math.min(naturalRingSec, holdSec + 1.85)
-      : Math.min(0.42, 0.18 + (1 - keyPos) * 0.22);
-    const noteOffTime = now + holdSec;
-    const stopTime = Math.min(now + naturalRingSec + 0.4, noteOffTime + releaseSec);
+    if (match) {
+      const buffer = this.decodedBuffers.get(match.sampleMidi);
+      if (buffer) {
+        this.triggerSampledGrandVoice(
+          ctx,
+          buffer,
+          match.playbackRate,
+          midi,
+          now,
+          durationSec,
+          velocity,
+          sustain
+        );
+        return;
+      }
+    }
 
-    // Master envelope for this voice (smooth damper release on key-up)
+    // Offline-only fallback if no real sample could be fetched
+    this.triggerOfflineFallbackVoice(ctx, midi, now, durationSec, velocity, sustain);
+  }
+
+  private triggerSampledGrandVoice(
+    ctx: AudioContext,
+    buffer: AudioBuffer,
+    playbackRate: number,
+    midi: number,
+    startTime: number,
+    durationSec: number,
+    velocity: number,
+    sustain: boolean
+  ): void {
+    if (!this.inputBus) return;
+
+    const params = computeAcousticVoiceParams(midi, velocity, durationSec, sustain);
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.playbackRate.setValueAtTime(playbackRate, startTime);
+
+    // Velocity-sensitive acoustic felt-hammer brightness filter
+    const toneFilter = ctx.createBiquadFilter();
+    toneFilter.type = 'lowpass';
+    toneFilter.Q.value = 0.55;
+    toneFilter.frequency.setValueAtTime(params.filterHz, startTime);
+
     const voiceGain = ctx.createGain();
-    const overallAmp = (0.24 - keyPos * 0.06) * Math.pow(vel, 1.15);
-    voiceGain.gain.setValueAtTime(0.0001, now);
-    // Soft felt hammer attack (~5ms in treble, ~10ms in deep bass)
-    const attackSec = 0.0045 + (1 - keyPos) * 0.0055;
-    voiceGain.gain.linearRampToValueAtTime(overallAmp, now + attackSec);
+    const noteOffTime = startTime + params.holdSec;
+    const sampleDurationSec = buffer.duration / playbackRate;
+    const stopTime = Math.min(startTime + sampleDurationSec, noteOffTime + params.releaseSec);
 
-    // Two-stage acoustic string decay (prompt sound -> singing aftersound)
-    const promptTime = now + Math.min(holdSec * 0.55, 0.16 + (1 - keyPos) * 0.35);
-    voiceGain.gain.exponentialRampToValueAtTime(
-      Math.max(0.0008, overallAmp * (0.56 - keyPos * 0.12)),
-      promptTime
-    );
-    voiceGain.gain.exponentialRampToValueAtTime(
-      Math.max(0.0005, overallAmp * 0.28),
-      Math.max(promptTime + 0.05, noteOffTime)
-    );
-    // Damper release or pedal tail
-    voiceGain.gain.exponentialRampToValueAtTime(0.0001, Math.max(noteOffTime + 0.06, stopTime));
+    // Zero-click micro-attack preserving the authentic recorded hammer transient
+    voiceGain.gain.setValueAtTime(0.0001, startTime);
+    voiceGain.gain.linearRampToValueAtTime(params.gain, startTime + 0.0025);
+    voiceGain.gain.setValueAtTime(params.gain, noteOffTime);
 
-    // Gentle stereo panning like sitting at the piano bench (bass slightly left, treble slightly right)
+    // Natural felt damper release (or long sustained resonance tail)
+    const releaseEnd = Math.max(noteOffTime + 0.08, stopTime);
+    voiceGain.gain.exponentialRampToValueAtTime(0.0001, releaseEnd);
+
     const panner =
       typeof ctx.createStereoPanner === 'function' ? ctx.createStereoPanner() : null;
+
+    source.connect(toneFilter);
+    toneFilter.connect(voiceGain);
     if (panner) {
-      panner.pan.setValueAtTime((keyPos - 0.5) * 0.48, now);
+      panner.pan.setValueAtTime(params.pan, startTime);
       voiceGain.connect(panner);
-      panner.connect(this.bodyEqLow);
+      panner.connect(this.inputBus);
     } else {
-      voiceGain.connect(this.bodyEqLow);
+      voiceGain.connect(this.inputBus);
     }
 
-    // Steel string stiffness inharmonicity B: slightly higher on bass & extreme treble
-    const inharmonicityB = 0.00009 + Math.pow(keyPos, 2.6) * 0.00055;
-
-    // Acoustic piano partial amplitudes & per-partial decay multipliers
-    // Deep bass notes rely more strongly on 2nd–5th harmonics; high treble is purer fundamental
-    const bassBoost = Math.max(0, 1 - keyPos * 2.2);
-    const brightness = 0.45 + vel * 0.72;
-    const partialSpecs = [
-      { k: 1, amp: 1.0 - bassBoost * 0.38, decayMul: 1.0, detuneCents: 0 },
-      // Second string of unison choir for authentic grand piano beating warmth
-      { k: 1, amp: (0.48 - bassBoost * 0.12), decayMul: 0.96, detuneCents: 0.85 + keyPos * 0.7 },
-      { k: 2, amp: (0.42 + bassBoost * 0.42) * brightness, decayMul: 0.68, detuneCents: -0.4 },
-      { k: 3, amp: (0.21 + bassBoost * 0.34) * brightness, decayMul: 0.46, detuneCents: 0.5 },
-      { k: 4, amp: (0.11 + bassBoost * 0.24) * brightness, decayMul: 0.31, detuneCents: -0.6 },
-      { k: 5, amp: (0.055 + bassBoost * 0.16) * brightness, decayMul: 0.21, detuneCents: 0.4 },
-      { k: 6, amp: (0.028 + bassBoost * 0.10) * brightness, decayMul: 0.15, detuneCents: 0 },
-    ];
-
-    const oscNodes: OscillatorNode[] = [];
-    const nyquistLimit = ctx.sampleRate * 0.43;
-
-    for (const spec of partialSpecs) {
-      const partialFreq =
-        spec.k * f0 * Math.sqrt(1 + inharmonicityB * spec.k * spec.k);
-      if (partialFreq > nyquistLimit || spec.amp < 0.008) continue;
-
-      const osc = ctx.createOscillator();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(partialFreq, now);
-      if (spec.detuneCents !== 0) {
-        osc.detune.setValueAtTime(spec.detuneCents, now);
-      }
-
-      const pGain = ctx.createGain();
-      const partialDecayTime = Math.max(
-        0.09,
-        Math.min(stopTime - now, naturalRingSec * spec.decayMul)
-      );
-      pGain.gain.setValueAtTime(spec.amp, now);
-      pGain.gain.exponentialRampToValueAtTime(
-        Math.max(0.0001, spec.amp * 0.015),
-        now + partialDecayTime
-      );
-
-      osc.connect(pGain);
-      pGain.connect(voiceGain);
-      osc.start(now);
-      osc.stop(stopTime + 0.03);
-      oscNodes.push(osc);
-    }
-
-    // Organic wool-felt hammer contact transient (filtered soft noise, zero electronic beep)
-    let hammerSource: AudioBufferSourceNode | null = null;
-    if (this.hammerNoiseBuffer) {
-      hammerSource = ctx.createBufferSource();
-      hammerSource.buffer = this.hammerNoiseBuffer;
-
-      const hammerFilter = ctx.createBiquadFilter();
-      hammerFilter.type = 'bandpass';
-      hammerFilter.frequency.setValueAtTime(
-        Math.min(3400, Math.max(320, f0 * 2.4 + 360 * vel)),
-        now
-      );
-      hammerFilter.Q.value = 1.1;
-
-      const hammerGain = ctx.createGain();
-      const hammerAmp = (0.09 + vel * 0.14) * (0.75 + keyPos * 0.35);
-      hammerGain.gain.setValueAtTime(hammerAmp, now);
-      hammerGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.036);
-
-      hammerSource.connect(hammerFilter);
-      hammerFilter.connect(hammerGain);
-      hammerGain.connect(voiceGain);
-      hammerSource.start(now);
-      hammerSource.stop(now + 0.045);
-    }
+    source.start(startTime);
+    source.stop(releaseEnd + 0.04);
 
     const handle = {
       stop: (stopAt?: number) => {
         try {
           const t = stopAt ?? ctx.currentTime;
           voiceGain.gain.cancelScheduledValues(t);
-          voiceGain.gain.setTargetAtTime(0.0001, t, 0.03);
-          for (const osc of oscNodes) {
-            osc.stop(t + 0.12);
-          }
-          hammerSource?.stop(t + 0.04);
+          voiceGain.gain.setTargetAtTime(0.0001, t, 0.035);
+          source.stop(t + 0.14);
         } catch {
           // Already stopped
         }
@@ -345,51 +467,162 @@ class PianoAudioEngine {
     };
 
     this.activeVoices.add(handle);
-    const primaryOsc = oscNodes[0];
-    if (primaryOsc) {
-      primaryOsc.onended = () => {
+    source.onended = () => {
+      this.activeVoices.delete(handle);
+      source.disconnect();
+      toneFilter.disconnect();
+      voiceGain.disconnect();
+      panner?.disconnect();
+    };
+  }
+
+  /**
+   * Warm offline-only fallback voice used strictly when the device has no network
+   * connection to load the recorded Yamaha C5 samples.
+   */
+  private triggerOfflineFallbackVoice(
+    ctx: AudioContext,
+    midi: number,
+    now: number,
+    durationSec: number,
+    velocity: number,
+    sustain: boolean
+  ): void {
+    if (!this.inputBus) return;
+    const params = computeAcousticVoiceParams(midi, velocity, durationSec, sustain);
+    const f0 = midiToFrequency(params.clampedMidi);
+    const noteOff = now + params.holdSec;
+    const stopTime = noteOff + params.releaseSec;
+
+    const voiceGain = ctx.createGain();
+    const amp = params.gain * 0.22;
+    voiceGain.gain.setValueAtTime(0.0001, now);
+    voiceGain.gain.linearRampToValueAtTime(amp, now + 0.006);
+    voiceGain.gain.exponentialRampToValueAtTime(Math.max(0.0005, amp * 0.35), noteOff);
+    voiceGain.gain.exponentialRampToValueAtTime(0.0001, Math.max(noteOff + 0.06, stopTime));
+
+    const toneFilter = ctx.createBiquadFilter();
+    toneFilter.type = 'lowpass';
+    toneFilter.frequency.setValueAtTime(Math.min(3600, params.filterHz * 0.45), now);
+    toneFilter.frequency.exponentialRampToValueAtTime(
+      Math.max(320, f0 * 2.2),
+      Math.max(now + 0.25, stopTime)
+    );
+
+    const oscs: OscillatorNode[] = [];
+    const partials = [
+      { k: 1, g: 0.72, d: 0 },
+      { k: 1, g: 0.36, d: 0.8 },
+      { k: 2, g: 0.34, d: -0.3 },
+      { k: 3, g: 0.16, d: 0.4 },
+    ];
+    for (const p of partials) {
+      const freq = p.k * f0;
+      if (freq > ctx.sampleRate * 0.42) continue;
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now);
+      if (p.d !== 0) osc.detune.setValueAtTime(p.d, now);
+      const pg = ctx.createGain();
+      pg.gain.setValueAtTime(p.g, now);
+      osc.connect(pg);
+      pg.connect(toneFilter);
+      osc.start(now);
+      osc.stop(stopTime + 0.04);
+      oscs.push(osc);
+    }
+
+    toneFilter.connect(voiceGain);
+    voiceGain.connect(this.inputBus);
+
+    const handle = {
+      stop: (stopAt?: number) => {
+        try {
+          const t = stopAt ?? ctx.currentTime;
+          voiceGain.gain.cancelScheduledValues(t);
+          voiceGain.gain.setTargetAtTime(0.0001, t, 0.03);
+          oscs.forEach((o) => o.stop(t + 0.1));
+        } catch {
+          // Already stopped
+        }
+      },
+    };
+    this.activeVoices.add(handle);
+    if (oscs[0]) {
+      oscs[0].onended = () => {
         this.activeVoices.delete(handle);
+        toneFilter.disconnect();
         voiceGain.disconnect();
-        panner?.disconnect();
       };
     }
   }
 
-  /** Soft wooden mechanical metronome tick */
+  /** Warm wooden mechanical metronome click (no electronic beep) */
   private triggerMetronomeClick(startTime: number, accented: boolean): void {
     const ctx = this.ensureContext();
     if (!ctx || !this.masterGain) return;
 
     const now = Math.max(startTime, ctx.currentTime);
-    const osc = ctx.createOscillator();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(accented ? 1120 : 840, now);
-    osc.frequency.exponentialRampToValueAtTime(accented ? 680 : 540, now + 0.018);
+    const length = Math.floor(ctx.sampleRate * 0.025);
+    const noiseBuf = ctx.createBuffer(1, length, ctx.sampleRate);
+    const data = noiseBuf.getChannelData(0);
+    for (let i = 0; i < length; i += 1) {
+      const env = Math.exp((-i / length) * 7.5);
+      data[i] = (Math.random() * 2 - 1) * env;
+    }
+
+    const src = ctx.createBufferSource();
+    src.buffer = noiseBuf;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(accented ? 1580 : 1120, now);
+    filter.Q.value = 5.5;
 
     const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(accented ? 0.11 : 0.065, now + 0.002);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.032);
+    gain.gain.setValueAtTime(accented ? 0.34 : 0.2, now);
 
-    osc.connect(gain);
+    src.connect(filter);
+    filter.connect(gain);
     gain.connect(this.masterGain);
-    osc.start(now);
-    osc.stop(now + 0.04);
+    src.start(now);
+    src.stop(now + 0.03);
   }
 
   public previewNote(midi: number, durationSec = 0.85, velocity = 0.72): void {
     const ctx = this.ensureContext();
     if (!ctx) return;
-    this.triggerPianoVoice(midi, ctx.currentTime, durationSec, velocity, false);
+
+    if (this.decodedBuffers.size > 0) {
+      this.triggerPianoVoice(midi, ctx.currentTime, durationSec, velocity, false);
+      return;
+    }
+
+    // On the very first click of a cold load, wait briefly for the real piano sample to decode
+    void this.ensureSampleReadyForMidi(ctx, midi, 900).then(() => {
+      if (!this.ctx) return;
+      this.triggerPianoVoice(midi, this.ctx.currentTime, durationSec, velocity, false);
+    });
   }
 
   public previewChord(midiNotes: number[], durationSec = 1.4, velocity = 0.66): void {
     const ctx = this.ensureContext();
     if (!ctx) return;
-    const base = ctx.currentTime;
-    midiNotes.forEach((midi, idx) => {
-      this.triggerPianoVoice(midi, base + idx * 0.022, durationSec, velocity, true);
-    });
+
+    const triggerAll = () => {
+      if (!this.ctx) return;
+      const base = this.ctx.currentTime;
+      midiNotes.forEach((midi, idx) => {
+        this.triggerPianoVoice(midi, base + idx * 0.022, durationSec, velocity, true);
+      });
+    };
+
+    if (this.decodedBuffers.size > 0) {
+      triggerAll();
+      return;
+    }
+
+    void this.ensureCoreSamplesReady(ctx, 1100).then(triggerAll);
   }
 
   private compileScoreEvents(score: ScoreDocument): ScheduledNote[] {
@@ -402,6 +635,7 @@ class PianoAudioEngine {
   ): void {
     this.stop(false);
     const ctx = this.ensureContext();
+    const sessionId = ++this.playSessionId;
 
     this.score = score;
     const beatsPerMeasure = getBeatsPerMeasure(score.timeSignature);
@@ -431,16 +665,32 @@ class PianoAudioEngine {
 
     this.nextMetronomeBeat = Math.ceil(initialBeat - 0.001);
     this.playOriginBeat = initialBeat;
-    this.playOriginAudioTime = ctx ? ctx.currentTime + 0.04 : performance.now() / 1000;
     this.isPlaying = true;
 
-    this.scheduleAhead();
-    this.schedulerTimer = window.setInterval(() => this.scheduleAhead(), 35);
-    this.startProgressLoop();
+    const startClockAndSchedule = () => {
+      if (!this.isPlaying || this.playSessionId !== sessionId) return;
+      const activeCtx = this.ctx;
+      this.playOriginAudioTime = activeCtx
+        ? activeCtx.currentTime + 0.04
+        : performance.now() / 1000;
+      this.scheduleAhead();
+      this.schedulerTimer = window.setInterval(() => this.scheduleAhead(), 35);
+      this.startProgressLoop();
+    };
+
+    // If real Yamaha C5 samples are already decoded, start with zero delay;
+    // otherwise wait briefly so the opening notes play with the genuine grand piano.
+    if (!ctx || this.decodedBuffers.size >= 4) {
+      startClockAndSchedule();
+    } else {
+      this.emitProgress(initialBeat);
+      void this.ensureCoreSamplesReady(ctx, 1400).then(startClockAndSchedule);
+    }
   }
 
   public pause(): void {
     if (!this.isPlaying || !this.score) return;
+    this.playSessionId += 1;
     this.pausedBeat = this.getCurrentBeat();
     this.clearTimersAndVoices();
     this.isPlaying = false;
@@ -448,6 +698,7 @@ class PianoAudioEngine {
   }
 
   public stop(resetBeat = true): void {
+    this.playSessionId += 1;
     this.clearTimersAndVoices();
     this.isPlaying = false;
     if (resetBeat) {
